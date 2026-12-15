@@ -1,0 +1,400 @@
+virglrenderer-android: fix hangs and leaked server processes on fence waits
+
+virgl_test_server forks one process per client. On a Huawei
+Maleoon 920 GPU the first GPU wait of any client (glFinish, buffer map)
+never finishes, and when the client then quits or is killed, its server
+process never exits and keeps a GL context and 25-40 MB:
+
+- vrend_renderer_create_fence() exports the native fence fd on the main
+  thread, and the sync thread exports it again with
+  eglDupNativeFenceFDANDROID() to wait on it. On this driver that second
+  call from the sync thread never returns, so the fence never signals.
+- VCMD_RESOURCE_BUSY_WAIT waits on the renderer eventfd only, without a
+  timeout and without watching the client socket, so it never sees the
+  client go away (main thread stuck in select()).
+- On cleanup, vrend_free_sync_thread() joins the sync thread, which is
+  still stuck in the driver (main thread stuck in pthread_join()).
+
+Fix:
+- export the native fence fd once, on the thread that created and flushed
+  the fence, before the sync thread can see it (as upstream d19ba2be also
+  does for the export), keep it in the fence and let the sync thread poll
+  that fd: it no longer calls into EGL for the fence, and later exports
+  dup() it;
+- busy wait: poll the client socket for hang-up together with the eventfd
+  and fail the command when the client is gone;
+- sync thread: wait for fences in 1 s steps and stop when the thread is
+  being stopped; also wake and stop the async-fence-cb poll wait;
+- vtest: a forked per-client process gets 10 s to tear down after its
+  client is gone, so a driver call that never returns during the teardown
+  cannot keep it alive.
+
+diff -ru a/src/vrend/vrend_renderer.c b/src/vrend/vrend_renderer.c
+--- a/src/vrend/vrend_renderer.c
++++ b/src/vrend/vrend_renderer.c
+@@ -36,6 +36,7 @@
+ #include "util/macros.h"
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
++#include "util/os_file.h"
+ #include "util/u_dual_blend.h"
+ #include "util/hash_table.h"
+ #include "util/ralloc.h"
+@@ -120,6 +121,11 @@
+       EGLSyncKHR eglsyncobj;
+ #endif
+    };
++   /* Native fd of an EGL fence, exported once when the fence is created, or
++    * -1. Waits and later exports use it, so the sync thread never has to call
++    * into EGL for the fence.
++    */
++   int fd;
+    struct list_head fences;
+ };
+ 
+@@ -373,6 +379,9 @@
+    virgl_gl_context sync_context;
+ 
+    cnd_t fence_cond;
++   /* set when the sync thread must stop, read without fence_mutex while
++    * the sync thread waits for a fence */
++   atomic_bool stop_sync_wait;
+ 
+    /* only used with async fence callback */
+    atomic_bool has_waiting_queries;
+@@ -7224,11 +7233,20 @@
+    if (!vrend_state.sync_thread)
+       return;
+ 
++   atomic_store(&vrend_state.stop_sync_wait, true);
++
+    mtx_lock(&vrend_state.fence_mutex);
+    vrend_state.stop_sync_thread = true;
+    cnd_signal(&vrend_state.fence_cond);
+    mtx_unlock(&vrend_state.fence_mutex);
+ 
++   if (vrend_state.use_async_fence_cb) {
++      /* the sync thread may be waiting for vrend_renderer_poll() */
++      mtx_lock(&vrend_state.poll_mutex);
++      cnd_signal(&vrend_state.poll_cond);
++      mtx_unlock(&vrend_state.poll_mutex);
++   }
++
+    thrd_join(vrend_state.sync_thread, NULL);
+    vrend_state.sync_thread = 0;
+ 
+@@ -7243,6 +7261,8 @@
+    list_del(&fence->fences);
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence) {
++      if (fence->fd >= 0)
++         close(fence->fd);
+       virgl_egl_fence_destroy(egl, fence->eglsyncobj);
+    } else
+ #endif
+@@ -7288,22 +7308,32 @@
+    }
+ }
+ 
++/* A blocking wait is done in steps of this length, so that a fence the
++ * driver never signals cannot keep the sync thread (and with it
++ * vrend_free_sync_thread() and the whole process) waiting forever.
++ */
++#define SYNC_WAIT_STEP_NS 1000000000ull
++
+ static bool do_wait(struct vrend_fence *fence, bool can_block)
+ {
+-#ifdef HAVE_EPOXY_EGL_H
+-   if (vrend_state.use_egl_fence)
+-      return virgl_egl_client_wait_fence(egl, fence->eglsyncobj, can_block);
+-#endif
+-
+    bool done = false;
+-   int timeout = can_block ? 1000000000 : 0;
++   uint64_t timeout = can_block ? SYNC_WAIT_STEP_NS : 0;
++
+    do {
++#ifdef HAVE_EPOXY_EGL_H
++      if (vrend_state.use_egl_fence) {
++         done = fence->fd >= 0 ?
++                virgl_egl_wait_fence_fd(fence->fd, timeout) :
++                virgl_egl_client_wait_fence(egl, fence->eglsyncobj, timeout);
++         continue;
++      }
++#endif
+       GLenum glret = glClientWaitSync(fence->glsyncobj, 0, timeout);
+       if (glret == GL_WAIT_FAILED) {
+          virgl_warn("Wait sync failed: illegal fence object %p\n", (void*) fence->glsyncobj);
+       }
+       done = glret != GL_TIMEOUT_EXPIRED;
+-   } while (!done && can_block);
++   } while (!done && can_block && !atomic_load(&vrend_state.stop_sync_wait));
+ 
+    return done;
+ }
+@@ -7371,7 +7401,7 @@
+          ret = cnd_timedwait(&vrend_state.poll_cond, &vrend_state.poll_mutex, &ts);
+          if (ret)
+             virgl_warn("timeout (5s) waiting for renderer poll() to finish.");
+-      } while (vrend_state.polling && ret);
++      } while (vrend_state.polling && ret && !atomic_load(&vrend_state.stop_sync_wait));
+    }
+ 
+    /* vrend_free_fences_for_context might have marked the fence invalid
+@@ -7429,6 +7459,7 @@
+    ctx_params.minor_ver = vrend_state.gl_minor_ver;
+ 
+    vrend_state.stop_sync_thread = false;
++   atomic_store(&vrend_state.stop_sync_wait, false);
+ 
+    vrend_state.sync_context = vrend_clicbs->create_gl_context_surfaceless(0, &ctx_params);
+    if (vrend_state.sync_context == NULL) {
+@@ -11448,6 +11479,7 @@
+    fence->ctx = ctx;
+    fence->flags = flags;
+    fence->fence_id = fence_id;
++   fence->fd = -1;
+ 
+ #ifdef HAVE_EPOXY_EGL_H
+    if (vrend_state.use_egl_fence) {
+@@ -11462,6 +11494,21 @@
+    if (fence->glsyncobj == NULL)
+       goto fail;
+ 
++#ifdef HAVE_EPOXY_EGL_H
++   /* Export the native fence fd once, right here on the thread that created
++    * and flushed the fence, before the sync thread can see the fence. With
++    * some drivers (seen with Huawei Maleoon) eglDupNativeFenceFDANDROID()
++    * called again for the fence from the sync thread never returns, and then
++    * neither does vrend_free_sync_thread().
++    */
++   if (vrend_state.use_egl_fence) {
++      if (!virgl_egl_export_fence(egl, fence->eglsyncobj, &fence->fd))
++         fence->fd = -1;
++      else if (virgl_fence_set_fd(fence_id, fence->fd))
++         virgl_error("failed to export fence sync object\n");
++   }
++#endif
++
+    if (vrend_state.sync_thread) {
+       mtx_lock(&vrend_state.fence_mutex);
+       list_addtail(&fence->fences, &vrend_state.fence_wait_list);
+@@ -11471,14 +11518,6 @@
+       list_addtail(&fence->fences, &vrend_state.fence_list);
+    }
+ 
+-#ifdef HAVE_EPOXY_EGL_H
+-   int fence_fd = -1;
+-   if (vrend_renderer_export_ctx0_fence(fence_id, &fence_fd) == 0 &&
+-       virgl_fence_set_fd(fence_id, fence_fd))
+-      virgl_error("failed to export fence sync object\n");
+-   if (fence_fd != -1)
+-      close(fence_fd);
+-#endif
+    return 0;
+ 
+  fail:
+@@ -13695,7 +13734,10 @@
+    }
+ 
+    if (found) {
+-      if (fence)
++      if (fence && fence->fd >= 0) {
++         *out_fd = os_dupfd_cloexec(fence->fd);
++         ret = *out_fd >= 0 ? 0 : -errno;
++      } else if (fence)
+          ret = virgl_egl_export_fence(egl, fence->eglsyncobj, out_fd) ? 0 : -EINVAL;
+       else
+          ret = virgl_egl_export_signaled_fence(egl, out_fd) ? 0 : -EINVAL;
+diff -ru a/src/vrend/vrend_winsys_egl.c b/src/vrend/vrend_winsys_egl.c
+--- a/src/vrend/vrend_winsys_egl.c
++++ b/src/vrend/vrend_winsys_egl.c
+@@ -935,16 +935,15 @@
+    eglDestroySyncKHR(egl->egl_display, fence);
+ }
+ 
+-static bool client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking)
++static bool client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns)
+ {
+-   EGLint egl_result = eglClientWaitSyncKHR(egl->egl_display, fence, 0,
+-                                            blocking ? EGL_FOREVER_KHR : 0);
++   EGLint egl_result = eglClientWaitSyncKHR(egl->egl_display, fence, 0, timeout_ns);
+    if (egl_result == EGL_FALSE)
+       virgl_warn("Wait sync failed\n");
+    return egl_result != EGL_TIMEOUT_EXPIRED_KHR;
+ }
+ 
+-bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking)
++bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns)
+ {
+ #ifndef _WIN32
+    /* attempt to poll the native fence fd instead of eglClientWaitSyncKHR() to
+@@ -952,29 +951,44 @@
+     */
+    int fd = -1;
+    if (!virgl_egl_export_fence(egl, fence, &fd)) {
+-      return client_wait_fence(egl, fence, blocking);
++      return client_wait_fence(egl, fence, timeout_ns);
+    }
+    assert(fd >= 0);
+ 
++   bool ret = virgl_egl_wait_fence_fd(fd, timeout_ns);
++   close(fd);
++   return ret;
++#else
++   return client_wait_fence(egl, fence, timeout_ns);
++#endif
++}
++
++/* Wait on a native fence fd that was already exported; the fd stays open. */
++bool virgl_egl_wait_fence_fd(int fd, uint64_t timeout_ns)
++{
++#ifndef _WIN32
++   int timeout_ms = timeout_ns == EGL_FOREVER_KHR ? -1 :
++                    (int)MIN2((timeout_ns + 999999) / 1000000, INT_MAX);
+    int ret;
+    struct pollfd pfd = {
+       .fd = fd,
+       .events = POLLIN,
+    };
+    do {
+-      ret = poll(&pfd, 1, blocking ? -1 : 0);
++      ret = poll(&pfd, 1, timeout_ms);
+       if (ret > 0 && (pfd.revents & (POLLERR | POLLNVAL))) {
+          ret = -1;
+          break;
+       }
+    } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+-   close(fd);
+ 
+    if (ret < 0)
+       virgl_warn("Wait sync failed\n");
+    return ret != 0;
+ #else
+-   return client_wait_fence(egl, fence, blocking);
++   (void)fd;
++   (void)timeout_ns;
++   return true;
+ #endif
+ }
+ 
+diff -ru a/src/vrend/vrend_winsys_egl.h b/src/vrend/vrend_winsys_egl.h
+--- a/src/vrend/vrend_winsys_egl.h
++++ b/src/vrend/vrend_winsys_egl.h
+@@ -89,7 +89,8 @@
+ bool virgl_egl_supports_fences(struct virgl_egl *egl);
+ EGLSyncKHR virgl_egl_fence_create(struct virgl_egl *egl);
+ void virgl_egl_fence_destroy(struct virgl_egl *egl, EGLSyncKHR fence);
+-bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, bool blocking);
++bool virgl_egl_client_wait_fence(struct virgl_egl *egl, EGLSyncKHR fence, uint64_t timeout_ns);
++bool virgl_egl_wait_fence_fd(int fd, uint64_t timeout_ns);
+ bool virgl_egl_export_signaled_fence(struct virgl_egl *egl, int *out_fd);
+ bool virgl_egl_export_fence(struct virgl_egl *egl, EGLSyncKHR fence, int *out_fd);
+ bool virgl_egl_different_gpu(struct virgl_egl *egl);
+diff -ru a/vtest/util.c b/vtest/util.c
+--- a/vtest/util.c
++++ b/vtest/util.c
+@@ -28,6 +28,12 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include <sys/select.h>
++#include <poll.h>
++#include <errno.h>
++
++#ifndef POLLRDHUP
++#define POLLRDHUP 0
++#endif
+ 
+ int vtest_wait_for_fd_read(int fd)
+ {
+@@ -49,6 +55,32 @@
+    return -1;
+ }
+ 
++/* Like vtest_wait_for_fd_read(), but also returns when client_fd (the client's
++ * socket) has been closed by the other side.  Returns 0 when fd is readable,
++ * 1 when the client is gone and a negative value on error.  A negative fd only
++ * checks client_fd without waiting; a negative client_fd is ignored.
++ */
++int vtest_wait_for_fd_read_or_hangup(int fd, int client_fd)
++{
++   struct pollfd fds[2] = {
++      { .fd = fd, .events = POLLIN },
++      { .fd = client_fd, .events = POLLRDHUP },
++   };
++   int ret;
++
++   do {
++      ret = poll(fds, 2, fd >= 0 ? -1 : 0);
++   } while (ret < 0 && errno == EINTR);
++
++   if (ret < 0)
++      return ret;
++
++   if (fds[1].revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL))
++      return 1;
++
++   return 0;
++}
++
+ int __failed_call(const char* func, const char *called, int ret)
+ {
+    fprintf(stderr, "%s called %s which failed (%d)\n", func, called, ret);
+diff -ru a/vtest/util.h b/vtest/util.h
+--- a/vtest/util.h
++++ b/vtest/util.h
+@@ -26,6 +26,7 @@
+ #define VTEST_UTIL_H
+ 
+ int vtest_wait_for_fd_read(int fd);
++int vtest_wait_for_fd_read_or_hangup(int fd, int client_fd);
+ 
+ int __failed_call(const char* func, const char *called, int ret);
+ 
+diff -ru a/vtest/vtest_renderer.c b/vtest/vtest_renderer.c
+--- a/vtest/vtest_renderer.c
++++ b/vtest/vtest_renderer.c
+@@ -1820,9 +1820,11 @@
+ 
+       /* TODO this is bad when there are multiple clients */
+       fd = virgl_renderer_get_poll_fd();
+-      if (fd != -1) {
+-         vtest_wait_for_fd_read(fd);
+-      }
++      /* Watch the client too: when the fence never signals, only its
++       * disconnect can end this loop, otherwise the server waits forever.
++       */
++      if (vtest_wait_for_fd_read_or_hangup(fd, ctx->out_fd) > 0)
++         return -1;
+       virgl_renderer_poll();
+    } while (true);
+ 
+diff -ru a/vtest/vtest_server.c b/vtest/vtest_server.c
+--- a/vtest/vtest_server.c
++++ b/vtest/vtest_server.c
+@@ -628,6 +628,9 @@
+    list_inithead(&server.inactive_clients);
+ }
+ 
++/* Upper bound for tearing down a forked client process after its client left. */
++#define VTEST_CLIENT_EXIT_TIMEOUT_SEC 10
++
+ static void vtest_server_run(void)
+ {
+    bool run = true;
+@@ -663,6 +666,15 @@
+          }
+       }
+ 
++      /* A forked process serves one client; once it is gone, only teardown
++       * and exit are left. Do not let a GPU driver call that never returns
++       * during the teardown keep the process (and its GPU memory) alive.
++       */
++      if (!server.main_server && !was_empty && is_empty) {
++         signal(SIGALRM, SIG_DFL);
++         alarm(VTEST_CLIENT_EXIT_TIMEOUT_SEC);
++      }
++
+       vtest_server_tidy_clients();
+ 
+       /* clean up renderer after the last active client is removed */
